@@ -6,6 +6,9 @@ on:
     - cron: "25 0 * * *"
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 concurrency:
   group: teld-checkin
   cancel-in-progress: false
@@ -32,4 +35,8 @@ jobs:
         env:
           TELD_COOKIE: ${{ secrets.TELD_COOKIE }}
           TELD_CITY_CODE: ${{ secrets.TELD_CITY_CODE }}
-        run: python3 main.py
+          SERVERCHAN_KEY: ${{ secrets.SERVERCHAN_KEY }}
+          BARK_URL: ${{ secrets.BARK_URL }}
+        run: |
+          set -o pipefail
+          python3 main.py 2>&1 | tee run.log

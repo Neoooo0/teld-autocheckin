@@ -18,7 +18,7 @@ import re
 import sys
 import time
 from datetime import datetime
-from urllib.parse import quote
+from urllib.parse import quote, urlencode
 from zoneinfo import ZoneInfo
 
 import requests
@@ -61,14 +61,35 @@ AUTH_ERROR_RE = re.compile(
 ALREADY_SIGNED_RE = re.compile(r"已签到|已打卡|已完成")
 
 
+# 公开仓库日志脱敏规则：任何输出都不得包含凭证、令牌、手机号或客户端 IP
+SENSITIVE_PATTERNS = [
+    (re.compile(
+        r"(?i)\b(telda|teldb|teldz|X-Token|Cookie|Authorization|Bearer|refreshToken|SERVERCHAN_KEY|BARK_URL)"
+        r"\s*[=:]\s*[^\s;&\"']+"),
+     r"\1=***"),
+    (re.compile(r"\b(?:[ABW]\d{2})?[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{4,}\b"), "***"),
+    (re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)"), "1xx****xxxx"),
+    (re.compile(r"(?<!\d)(?:\d{1,3}\.){3}\d{1,3}(?!\d)"), "***.***.***.***"),
+    (re.compile(r"\b[A-Fa-f0-9]{32,}\b"), "***"),
+]
+
+
+def sanitize(text: str) -> str:
+    """抹除日志/摘要/通知中可能出现的凭证与个人信息。"""
+    out = str(text)
+    for pattern, repl in SENSITIVE_PATTERNS:
+        out = pattern.sub(repl, out)
+    return out
+
+
 def log(msg: str) -> None:
-    print(f"[特来电] {msg}", flush=True)
+    print(f"[特来电] {sanitize(msg)}", flush=True)
 
 
 def summary(title: str, body: str = "") -> None:
-    """写入 GitHub Step Summary（本地运行时仅打印）. """
+    """写入 GitHub Step Summary（本地运行时仅打印），内容强制脱敏。"""
     path = os.environ.get("GITHUB_STEP_SUMMARY")
-    text = f"## {title}\n\n{body}\n" if body else f"## {title}\n"
+    text = f"## {sanitize(title)}\n\n{sanitize(body)}\n" if body else f"## {sanitize(title)}\n"
     if path:
         try:
             with open(path, "a", encoding="utf-8") as f:
@@ -76,6 +97,35 @@ def summary(title: str, body: str = "") -> None:
         except OSError as exc:
             log(f"Step Summary 写入失败: {exc}")
     print(text.strip(), flush=True)
+
+
+def notify(title: str, content: str) -> None:
+    """可选通知：Server酱 SendKey / Bark，未配置则跳过；失败不影响签到主流程。
+
+    - 仅「签到成功」与「签到失败」推送；「今日已签到，跳过」等不重复推送。
+    - 修正渠道：改 SERVERCHAN_KEY / BARK_URL；取消通知：删除对应 Secret。
+    """
+    title, content = sanitize(title), sanitize(content)
+    channels: list[tuple[str, str, bytes | None, dict[str, str]]] = []
+    serverchan = os.environ.get("SERVERCHAN_KEY", "").strip()
+    if serverchan:
+        body = urlencode({"title": title, "desp": content}).encode("utf-8")
+        channels.append((
+            "Server酱",
+            f"https://sctapi.ftqq.com/{serverchan}.send",
+            body,
+            {"Content-Type": "application/x-www-form-urlencoded"},
+        ))
+    bark = os.environ.get("BARK_URL", "").strip().rstrip("/")
+    if bark:
+        url = f"{bark}/{quote(title, safe='')}/{quote(content, safe='')}"
+        channels.append(("Bark", url, None, {}))
+    for name, url, body, headers in channels:
+        try:
+            requests.post(url, data=body, headers=headers, timeout=10)
+        except Exception as exc:  # noqa: BLE001 - 通知失败不阻断签到
+            # 只打异常类型，避免 requests 把含 SendKey 的 URL 带进错误文本
+            log(f"{name} 通知发送失败（不影响签到）：{type(exc).__name__}")
 
 
 def sha256_hex(text: str) -> str:
@@ -336,7 +386,7 @@ def progress_text(info: dict) -> str:
 def main() -> int:
     raw_cookie = os.environ.get("TELD_COOKIE", "").strip()
     if not raw_cookie:
-        summary("未配置登录凭证", "请在仓库 Settings → Secrets → Actions 添加 `TELD_COOKIE`，然后手动触发一次工作流。\n\n抓取方式见 README.md。")
+        summary("未配置登录凭证", "请在仓库 Settings → Secrets → Actions 添加 `TELD_COOKIE`，然后手动触发一次工作流。")
         log("未配置 TELD_COOKIE，跳过执行")
         return 0
 
@@ -348,7 +398,7 @@ def main() -> int:
             "且抓包中不含可续期的 `teldb`。\n\n"
             "请抓微信「特来电」小程序的登录态：打开小程序 →「我的 → 签到/打卡领好礼」，"
             "捕获 `sgi.teld.cn/api/invoke`（或 `sgi.teld.cc/api/invoke`）请求头 Cookie，"
-            "取其中 `telda`、`teldb`、`teldz`、`ta_cityCode` 写入 `TELD_COOKIE`。详情见 README.md。",
+            "取其中 `telda`、`teldb`、`teldz`、`ta_cityCode` 写入 `TELD_COOKIE`。",
         )
         log("检测到 App 抓包，需改用小程序 Cookie")
         return 0
@@ -429,15 +479,25 @@ def main() -> int:
         reward = reward_name(data) or name
         summary("签到成功", progress + (f"\n奖品：{reward}" if reward else ""))
         log("签到成功，" + progress + (f"，奖品：{reward}" if reward else ""))
+        # 仅真正签到成功时推送，避免「今日已签到，跳过」重复打扰
+        notify(
+            "特来电签到成功",
+            progress
+            + (f"\n奖品：{reward}" if reward else "")
+            + f"\n{now.strftime('%Y-%m-%d %H:%M:%S UTC+8')}",
+        )
         return 0
 
     except Exception as exc:  # noqa: BLE001 - 顶层兜底并输出摘要
-        msg = str(exc)[:200]
+        msg = sanitize(str(exc))[:200]
         log("任务失败：" + msg)
         if AUTH_ERROR_RE.search(msg) or "刷新凭证" in msg or "client_id" in msg:
-            summary("登录态已失效", "请重新抓取特来电小程序签到页的 Cookie，并更新 `TELD_COOKIE` Secret。\n\n" + msg)
+            hint = "请重新抓取特来电小程序签到页的 Cookie，并更新 `TELD_COOKIE` Secret。"
+            summary("登录态已失效", hint + "\n\n" + msg)
+            notify("特来电登录态已失效", hint + "\n" + msg)
         else:
             summary("签到失败", msg)
+            notify("特来电签到失败", msg[:300])
         return 1
 
 
