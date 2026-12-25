@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: teld-checkin
@@ -39,4 +39,25 @@ jobs:
           BARK_URL: ${{ secrets.BARK_URL }}
         run: |
           set -o pipefail
-          python3 main.py 2>&1 | tee run.log
+          { echo "=== $(date -u '+%Y-%m-%d %H:%M:%S UTC') ==="; python3 main.py 2>&1; } | tee run.log
+
+      # 提交脱敏后的 run.log 作为活动记录，防止公开仓库长期无提交导致定时任务被停用
+      # 仅提交 run.log，绝不触碰 workflow 文件（铁律：bot 不改 workflow/cron）
+      - name: Commit run.log
+        if: always()
+        run: |
+          python3 -c '
+          import importlib.util, pathlib
+          spec = importlib.util.spec_from_file_location("m", "main.py")
+          m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+          p = pathlib.Path("run.log")
+          p.write_text("\n".join(m.sanitize(line) for line in p.read_text(errors="replace").splitlines()) + "\n", encoding="utf-8")
+          '
+          git config --local user.name "github-actions[bot]"
+          git config --local user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git pull --rebase --autostash -q origin main || true
+          git add run.log
+          if ! git diff --cached --quiet; then
+            git commit -m "chore: save run.log"
+            git push
+          fi
