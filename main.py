@@ -130,14 +130,36 @@ def js_encode(text: str) -> str:
 
 
 def parse_cookie(raw: str) -> dict[str, str]:
+    """支持 `;` 分隔的 Cookie，也支持 `&` 分隔的表单 body（自动提取 X-Token 等）."""
     result: dict[str, str] = {}
-    for pair in raw.split(";"):
+    parts = raw.split(";") if ";" in raw else raw.split("&")
+    for pair in parts:
         pair = pair.strip()
         if "=" not in pair:
             continue
         k, v = pair.split("=", 1)
-        result[k.strip()] = v.strip()
+        k, v = k.strip(), v.strip()
+        if k == "X-Token" and "telda" not in result:
+            result["telda"] = v
+        elif k == "ASDI" and "teldz" not in result:
+            result["teldz"] = v
+        elif k == "ACOI" and "ta_cityCode" not in result:
+            result["ta_cityCode"] = v
+        else:
+            result[k] = v
     return result
+
+
+def is_app_capture(raw: str, cookie: dict[str, str]) -> bool:
+    """识别 iOS/Android App 抓包（B01 令牌前缀 / ATS+AVER / ARS=APP）. """
+    token = cookie.get("telda") or ""
+    return (
+        token.startswith("B01")
+        or "ATS=" in raw
+        or "AVER=" in raw
+        or "ARS=APP" in raw
+        or cookie.get("ARS", "").upper() == "APP"
+    )
 
 
 class TeldClient:
@@ -319,6 +341,18 @@ def main() -> int:
         return 0
 
     cookie = parse_cookie(raw_cookie)
+    if is_app_capture(raw_cookie, cookie):
+        summary(
+            "检测到 App 抓包，需改用小程序 Cookie",
+            "iOS/Android App 的 `B01` 令牌与 `ATS/AVER`（DES 加密、10 秒有效）无法用于每日定时任务，"
+            "且抓包中不含可续期的 `teldb`。\n\n"
+            "请抓微信「特来电」小程序的登录态：打开小程序 →「我的 → 签到/打卡领好礼」，"
+            "捕获 `sgi.teld.cn/api/invoke`（或 `sgi.teld.cc/api/invoke`）请求头 Cookie，"
+            "取其中 `telda`、`teldb`、`teldz`、`ta_cityCode` 写入 `TELD_COOKIE`。详情见 README.md。",
+        )
+        log("检测到 App 抓包，需改用小程序 Cookie")
+        return 0
+
     telda, teldb = cookie.get("telda", ""), cookie.get("teldb", "")
     if not telda or not teldb:
         summary("登录凭证不完整", "Cookie 中缺少 `telda` 或 `teldb`，请重新抓取特来电小程序签到页的完整 Cookie。")

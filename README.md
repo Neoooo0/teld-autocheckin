@@ -21,15 +21,17 @@
 
 > 本脚本只签你已经开始的挑战，不会替你自动选择奖品。
 
-### 2. 抓取登录 Cookie
+### 2. 抓取登录 Cookie（必须是微信小程序，不是 App）
 
-用抓包工具（Charles / Fiddler / Stream / 代理 MITM）捕获小程序对 `sgi.teld.cn/api/invoke` 或 `sgi.teld.cc/api/invoke` 的请求头 `Cookie`，形如：
+> **重要**：iOS / Android **App** 的抓包（特征：`X-Token` 以 `B01` 开头、表单含 `ATS`/`AVER`/`ARS=APP`）**无法用于每日自动签到**——App 的 `AVER` 是 DES 加密、约 10 秒即失效且密钥在 App 二进制内，`X-Token` 约 20 分钟过期且抓包里不含可续期的 `teldb`，服务端也拒绝用 WEB 来源复用 `B01` 令牌。请务必抓**微信小程序**的登录态。
+
+用抓包工具（Charles / Fiddler / Stream / 代理 MITM）捕获**微信「特来电」小程序**对 `sgi.teld.cn/api/invoke` 或 `sgi.teld.cc/api/invoke` 的请求头 `Cookie`，形如：
 
 ```
 telda=<access_token>; teldb=<refresh_token>; teldc=0; teldz=<client_ip>; ta_cityCode=<城市编码>
 ```
 
-`telda`、`teldb` 为必需；`teldz`、`ta_cityCode` 可选（城市编码用于「未开始挑战」时列出可选奖品）。
+`telda`、`teldb` 为必需（小程序版 `telda` 可自动用 `teldb` 续期，因此能长期无人值守）；`teldz`、`ta_cityCode` 可选（城市编码用于「未开始挑战」时列出可选奖品）。脚本也支持直接粘贴小程序抓包的 `&` 分隔请求体（会自动提取 `X-Token` 作为 `telda`）。
 
 ### 3. 配置 Secrets
 
