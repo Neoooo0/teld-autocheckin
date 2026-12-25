@@ -50,7 +50,7 @@ printf '%s' "370200" | gh secret set TELD_CITY_CODE --repo Neoooo0/teld-autochec
 ### 4. 手动验证
 
 ```bash
-gh workflow run TeldCheckin.yml --repo Neoooo0/teld-autocheckin --ref main
+gh workflow run AutoCheckin.yml --repo Neoooo0/teld-autocheckin --ref main
 ```
 
 在 Actions 运行页的 Step Summary 查看结果。默认每日 **08:25（UTC+8）** 自动执行。
