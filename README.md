@@ -59,6 +59,7 @@ gh workflow run AutoCheckin.yml --repo Neoooo0/teld-autocheckin --ref main
 
 ## 凭证失效排查
 
+- `telda` 有效期约 20 分钟，脚本每次运行都会自动用 `teldb` 刷新，无需手动处理；`teldb` 有效期约 15 天（JWT 的 `exp` 字段），到期后需重新抓包并更新 `TELD_COOKIE`。旧 `teldb` 可重复刷新，不会因刷新一次就作废。
 - Step Summary 显示「登录态已失效」或接口返回鉴权错误：重新抓包获取新的 `telda` / `teldb`，更新 `TELD_COOKIE` 后手动触发验证。
 - 显示「请先在小程序选择打卡奖品」：说明当前没有进行中的挑战，需在小程序里选好奖品并开始打卡。
 - 显示「今日已签到，跳过」：正常，说明当天已签到成功。
