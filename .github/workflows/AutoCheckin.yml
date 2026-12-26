@@ -2,8 +2,8 @@ name: TeldCheckin
 
 on:
   schedule:
-    # 08:25 UTC+8 每日自动签到（对应 00:25 UTC）
-    - cron: "25 0 * * *"
+    # 与吉利银河保持一致：UTC 19:00 = 北京时间次日 03:00
+    - cron: "0 19 * * *"
   workflow_dispatch:
 
 permissions:
