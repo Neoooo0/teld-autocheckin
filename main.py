@@ -356,12 +356,45 @@ class TeldClient:
             self.refresh()
 
     def pro(self, sid: str, params: dict | None = None) -> dict:
-        result = self.call(sid, [("request", js_stringify(params or {}))], "1")
+        return self.pro_raw(sid, [("request", js_stringify(params or {}))])
+
+    def pro_raw(self, sid: str, fields: list[tuple[str, str]]) -> dict:
+        result = self.call(sid, fields, "1")
         if str(result.get("state")) != "1" and self._is_auth_error(result) and not self.auth_retried:
             self.auth_retried = True
             self.ensure_token(force=True)
-            result = self.call(sid, [("request", js_stringify(params or {}))], "1")
+            result = self.call(sid, fields, "1")
         return result
+
+
+def task_is_done(t: dict) -> bool:
+    if not t:
+        return False
+    if t.get("IsCompleted") in (True, 1, "1"):
+        return True
+    target = int(t.get("TaskTarget") or 0)
+    done = int(t.get("TaskComplete") or 0)
+    return target > 0 and done >= target
+
+
+def task_label(t: dict) -> str:
+    name = str((t or {}).get("TaskName") or "任务")
+    target = int((t or {}).get("TaskTarget") or 0)
+    done = int((t or {}).get("TaskComplete") or 0)
+    if task_is_done(t):
+        return name + "(已完成)"
+    return name + (f"({done}/{target})" if target > 1 else "")
+
+
+def task_kind(t: dict) -> str:
+    kind = int((t or {}).get("TaskType") or 0)
+    if kind == 6:
+        return "video"
+    if kind == 5:
+        return "comment"
+    if kind in (1, 2, 8):
+        return "invite"
+    return "manual"
 
 
 def reward_name(info: dict) -> str:
@@ -380,7 +413,14 @@ def activity_name(act: dict) -> str:
 def progress_text(info: dict) -> str:
     days = int(info.get("ContinuousDays") or 0)
     target = int(info.get("TargetDays") or 0)
-    return f"连续签到 {days} 天" + (f" / 目标 {target} 天" if target else "")
+    surplus_raw = info.get("SurplusDays")
+    surplus = int(surplus_raw) if surplus_raw is not None else max(target - days, 0)
+    text = f"连续签到 {days} 天"
+    if target > 0:
+        text += f" / 目标 {target} 天 · 还差 {max(surplus, 0)} 天"
+        if info.get("TotalDays") is not None:
+            text += f"（累计 {int(info['TotalDays'])} 天）"
+    return text
 
 
 def main() -> int:
@@ -422,6 +462,7 @@ def main() -> int:
         now = datetime.now(ZoneInfo("Asia/Shanghai"))
         ym = now.year * 100 + now.month
         today = now.strftime("%Y-%m-%d")
+        stamp = now.strftime("%Y-%m-%d %H:%M:%S UTC+8")
 
         status = client.pro("ProSrv-GetCheckInStatus", {"YearMonth": ym})
         no_challenge = (
@@ -452,40 +493,293 @@ def main() -> int:
             return 0
 
         name = reward_name(info) or str(info.get("ActivityName") or "")
-        calendar = info.get("CheckInCalendar") or []
-        today_rec = next(
-            (item for item in calendar if str(item.get("Date") or "")[:10] == today), None
-        )
-        signed = bool(today_rec.get("IsSuccess")) if today_rec else info.get("CompleteDailyTask") == 2
-        if signed:
-            msg = progress_text(info) + (f"\n奖品：{name}" if name else "")
+        made_dates: list[str] = []
+        run_note = ""
+        left_miss_days = 0
+
+        def refresh_status() -> None:
+            nonlocal info
+            s = client.pro("ProSrv-GetCheckInStatus", {"YearMonth": now.year * 100 + now.month})
+            if str(s.get("state")) == "1" and s.get("data"):
+                info = s["data"]
+
+        def refresh_tasks(fallback: list[dict]) -> list[dict]:
+            t = client.pro("ProSrv-GetCheckInTask", {"MakeUpDate": ""})
+            if str(t.get("state")) == "1" and isinstance((t.get("data") or {}).get("DailyTasks"), list):
+                return t["data"]["DailyTasks"]
+            return fallback
+
+        def today_signed() -> bool:
+            calendar = info.get("CheckInCalendar") or []
+            rec = next((x for x in calendar if str(x.get("Date") or "")[:10] == today), None)
+            return int(info.get("CompleteDailyTask") or 0) == 2 or bool(rec and rec.get("IsSuccess"))
+
+        def progress_line() -> str:
+            return progress_text(info)
+
+        def makeup_suffix(extra_note: str) -> str:
+            s = ""
+            if made_dates:
+                s += f"\n补卡记录：已用免费补签卡补 {('、'.join(made_dates))}（剩免费补签 {int(info.get('FreeMakeUpCount') or 0)} 张）"
+            if left_miss_days > 0:
+                s += f"\n仍有 {left_miss_days} 天漏签未补（免费补签卡不足）"
+            if extra_note:
+                s += "\n" + extra_note
+            return s
+
+        def announce_success(title: str, body: str) -> None:
+            summary(title, body)
+            log(title + "，" + progress_line())
+            notify("特来电" + title, body + f"\n{stamp}")
+
+        def complete_direct() -> bool:
+            """直接调用签到接口；成功返回 True，已签到返回 True，其它失败返回 False。"""
+            result = client.pro("ProSrv-CompleteCheckInTask", {})
+            if str(result.get("state")) != "1":
+                errmsg = str(result.get("errmsg") or "")
+                if ALREADY_SIGNED_RE.search(errmsg):
+                    refresh_status()
+                    announce_success("今日已签到，跳过", errmsg + makeup_suffix(""))
+                    return True
+                return False
+            data = result.get("data") or {}
+            if not data.get("IsCheckInSuccess"):
+                raise RuntimeError("签到未成功")
+            refresh_status()
+            progress = f"连续签到 {data.get('ContinuousDays', 0)} 天 · 累计 {data.get('TotalDays', 0)} 天"
+            reward = reward_name(data) or name
+            announce_success("签到成功", progress + (f"\n奖品：{reward}" if reward else "") + makeup_suffix(""))
+            return True
+
+        # 1) 漏签优先用免费补签卡补回
+        for _ in range(5):
+            mk = client.pro("ProSrv-GetCheckInMakeUpData", {"ChallengeID": info.get("ChallengeID", "")})
+            md = mk.get("data") or {}
+            miss_list = md.get("MissDaysList") or []
+            left_miss_days = int(md.get("TotalMissDays") if md.get("TotalMissDays") is not None else len(miss_list)) or 0
+            if not miss_list or left_miss_days <= 0:
+                left_miss_days = 0
+                break
+            if int(info.get("FreeMakeUpCount") or 0) <= 0:
+                break
+            mr = client.pro("ProSrv-MakeUpCheckIn", {"MakeUpType": 1})
+            if str(mr.get("state")) == "1" and ((mr.get("data") or {}).get("IsMakeUpSuccess")):
+                dstr = str((mr.get("data") or {}).get("MakeUpDate") or miss_list[0] or "")[:10][5:]
+                made_dates.append(dstr or "漏签日")
+                log("免费补签卡补卡成功：" + dstr)
+                refresh_status()
+                time.sleep(0.6)
+            else:
+                log("免费补签未完成：" + str(mr.get("errmsg") or mr.get("errcode") or "未知原因"))
+                break
+        if made_dates:
+            mk_after = client.pro("ProSrv-GetCheckInMakeUpData", {"ChallengeID": info.get("ChallengeID", "")})
+            ma = mk_after.get("data") or {}
+            left_miss_days = int(ma.get("TotalMissDays") if ma.get("TotalMissDays") is not None else len(ma.get("MissDaysList") or [])) or 0
+        refresh_status()
+
+        # 2) 补卡后今日已签到则跳过
+        if today_signed():
+            msg = progress_line() + (f"\n奖品：{name}" if name else "") + makeup_suffix("")
             summary("今日已签到，跳过", msg)
-            log("今日已签到，" + progress_text(info))
+            log("今日已签到，" + progress_line() + (f"，已补 {('、'.join(made_dates))}" if made_dates else ""))
             return 0
 
-        result = client.pro("ProSrv-CompleteCheckInTask", {})
-        if str(result.get("state")) != "1":
-            errmsg = str(result.get("errmsg") or "")
-            if ALREADY_SIGNED_RE.search(errmsg):
-                summary("今日已签到，跳过", errmsg)
-                log("今日已签到：" + errmsg)
-                return 0
-            raise RuntimeError(str(result.get("errmsg") or result.get("errcode") or "签到失败"))
+        # 3) 读取每日任务
+        tk_res = client.pro("ProSrv-GetCheckInTask", {"MakeUpDate": ""})
+        daily = (tk_res.get("data") or {}).get("DailyTasks") or []
+        if str(tk_res.get("state")) != "1" or not daily:
+            if not complete_direct():
+                raise RuntimeError("签到失败")
+            return 0
 
-        data = result.get("data") or {}
-        if not data.get("IsCheckInSuccess"):
-            raise RuntimeError("签到未成功")
-        progress = f"连续签到 {data.get('ContinuousDays', 0)} 天 · 累计 {data.get('TotalDays', 0)} 天"
-        reward = reward_name(data) or name
-        summary("签到成功", progress + (f"\n奖品：{reward}" if reward else ""))
-        log("签到成功，" + progress + (f"，奖品：{reward}" if reward else ""))
-        # 仅真正签到成功时推送，避免「今日已签到，跳过」重复打扰
-        notify(
-            "特来电签到成功",
-            progress
-            + (f"\n奖品：{reward}" if reward else "")
-            + f"\n{now.strftime('%Y-%m-%d %H:%M:%S UTC+8')}",
-        )
+        # 4) 视频广告任务（TaskType=6）：模拟观看并上报
+        for _ in range(4):
+            pending_video = [t for t in daily if task_kind(t) == "video" and not task_is_done(t)]
+            if not pending_video:
+                break
+            log("开始处理视频广告任务")
+            cache = client.pro("ProSrv-SetCheckInTaskTypeCache", {
+                "ChallengeID": info.get("ChallengeID", ""), "TaskType": 6, "CheckInType": 4,
+            })
+            if str(cache.get("state")) != "1":
+                run_note = "视频任务缓存失败：" + str(cache.get("errmsg") or "")
+                log(run_note)
+                break
+            time.sleep(15)
+            up = client.pro("ProSrv-CheckInTaskUpForApp", {"ChallengeID": info.get("ChallengeID", ""), "TaskType": 6})
+            up_msg = str(up.get("errmsg") or "")
+            if str(up.get("state")) != "1" and re.search(r"稍后|频繁|时长|时间|过快", up_msg):
+                time.sleep(15)
+                up = client.pro("ProSrv-CheckInTaskUpForApp", {"ChallengeID": info.get("ChallengeID", ""), "TaskType": 6})
+                up_msg = str(up.get("errmsg") or "")
+            log(f"视频任务上报结果：state={up.get('state')}" + (f"，{up_msg}" if up_msg else ""))
+            daily = refresh_tasks(daily)
+            refresh_status()
+            if today_signed():
+                break
+            if str(up.get("state")) != "1":
+                run_note = "视频任务上报未通过：" + (up_msg or "请稍后查看")
+                break
+            time.sleep(1)
+
+        # 5) 电站评论任务（TaskType=5）
+        daily = refresh_tasks(daily)
+        refresh_status()
+        comment_task = next((t for t in daily if task_kind(t) == "comment" and not task_is_done(t)), None)
+        if comment_task and not today_signed():
+            need = min(max(int(comment_task.get("TaskTarget") or 1) - int(comment_task.get("TaskComplete") or 0), 1), 5)
+            cc = client.pro("ProSrv-SetCheckInTaskTypeCache", {
+                "ChallengeID": info.get("ChallengeID", ""), "TaskType": 5, "CheckInType": 4,
+            })
+            if str(cc.get("state")) != "1":
+                log("评论任务缓存返回：" + str(cc.get("errmsg") or cc.get("state")))
+            tag_ids: list[str] = []
+            try:
+                tg = client.pro_raw("SMSSG-GetImpressionTagOptions", [("AppId", "")])
+                groups = tg.get("data") if isinstance(tg.get("data"), list) else []
+                g5 = next((g for g in groups if str(g.get("Score")) == "5"), None)
+                tag_ids = [x["TagId"] for x in (g5.get("Tags") or [])[:2] if x.get("TagId")] if g5 else []
+            except Exception as exc:  # noqa: BLE001
+                log("拉取评论标签异常：" + type(exc).__name__)
+            if not tag_ids:
+                tag_ids = ["a8e00001-0000-4000-8000-000000000001"]
+            ord_filter = js_stringify({
+                "isAgentList": "0", "orderNotContainIds": [], "chargeStartTime": "", "chargeEndTime": "",
+                "orderStartTime": "", "orderCount": 20, "orderTab": "00", "orderType": "00",
+            })
+            ord_res = client.pro_raw("OCRSG-GetOrderListForApp", [("filter", ord_filter)])
+            charges = ((ord_res.get("data") or {}).get("charges") or [])
+            now_ms = time.time() * 1000
+            candidates = []
+            for o in charges:
+                if not o or str(o.get("orderStateCode")) != "04" or o.get("commented"):
+                    continue
+                if int(o.get("orderType") or 0) == 8 or str(o.get("agentCharge") or "") == "1" or o.get("refundOrder"):
+                    continue
+                if not o.get("stationID") or not o.get("orderID"):
+                    continue
+                try:
+                    ts = datetime.strptime(str(o.get("chargeDate") or ""), "%Y-%m-%d %H:%M:%S").replace(tzinfo=ZoneInfo("Asia/Shanghai")).timestamp() * 1000
+                except ValueError:
+                    continue
+                if 0 <= now_ms - ts <= 604800000:
+                    candidates.append(o)
+            log(f"评论任务：候选订单 {len(candidates)} 个，需评论 {need} 条")
+            texts = [
+                "充电很顺利，设备状态好，体验不错",
+                "充电速度快，场地好找，整体很满意",
+                "桩很好使，即插即充很顺畅，推荐",
+                "充电体验不错，现场环境整洁方便",
+                "充电稳定顺利，操作简单，好评",
+            ]
+            cmt_done = 0
+            last_cmt_err = ""
+            for i, o in enumerate(candidates[:8]):
+                if cmt_done >= need:
+                    break
+                ic = client.pro_raw("SMS-IsCommented", [("orderId", str(o["orderID"]))])
+                if str(ic.get("state")) == "1" and ic.get("data") in (True, "true", 1):
+                    continue
+                sr = client.pro("SMSSG-AddStationImpression", {
+                    "Score": "5", "Content": texts[(cmt_done + i) % len(texts)],
+                    "StaID": str(o["stationID"]), "imgbase": [], "Tags": tag_ids,
+                    "OrderId": o["orderID"],
+                })
+                if str(sr.get("state")) == "1" and ((sr.get("data") or {}).get("Id")):
+                    cmt_done += 1
+                    log(f"电站评论发表成功（{cmt_done}/{need}）")
+                    time.sleep(2)
+                else:
+                    last_cmt_err = str(sr.get("errmsg") or (sr.get("data") or {}).get("Msg") or sr.get("errcode") or "提交失败")
+                    log("电站评论提交未通过：" + last_cmt_err)
+                    time.sleep(1)
+            time.sleep(1.5)
+            refresh_status()
+            daily = refresh_tasks(daily)
+            cmt_still = [t for t in daily if task_kind(t) == "comment" and not task_is_done(t)]
+            if cmt_done == 0:
+                run_note = (run_note + "；" if run_note else "") + (
+                    "评论提交未成功：" + (last_cmt_err or "接口未返回成功") if candidates
+                    else "当前没有 7 天内可评价的已完成充电订单，无法自动评论"
+                )
+            elif cmt_still:
+                run_note = (run_note + "；" if run_note else "") + f"已发表 {cmt_done} 条评论，但评论任务进度暂未更新"
+            else:
+                log(f"评论任务已完成（发表 {cmt_done} 条）")
+
+        # 6) 复查今日是否已自动签成
+        refresh_status()
+        if today_signed():
+            announce_success("签到成功", progress_line() + (f"\n奖品：{name}" if name else "") + makeup_suffix(""))
+            return 0
+
+        pending = [t for t in daily if not task_is_done(t)]
+        if not pending:
+            if not complete_direct():
+                summary("任务完成待确认打卡", progress_line() + (f"\n奖品：{name}" if name else "") + "\n任务已上报完成，请在小程序查看今日打卡状态" + makeup_suffix(""))
+                notify("特来电任务完成待确认打卡", progress_line() + "\n任务已上报完成，请在小程序查看今日打卡状态")
+            return 0
+
+        manual_list = [t for t in pending if task_kind(t) == "manual"]
+        invite_list = [t for t in pending if task_kind(t) == "invite"]
+        video_left = [t for t in pending if task_kind(t) == "video"]
+        comment_left = [t for t in pending if task_kind(t) == "comment"]
+
+        if manual_list or video_left or comment_left:
+            parts = [task_label(t) for t in manual_list + video_left + comment_left]
+            parts += [task_label(t) for t in invite_list]
+            body = (
+                progress_line() + (f"\n奖品：{name}" if name else "") +
+                "\n需手动完成：" + "；".join(parts) +
+                (f"\n原因：{run_note}" if run_note else "") +
+                "\n请在小程序手动处理（完成后自动打卡），避免漏签耗补卡" +
+                makeup_suffix("")
+            )
+            log("今日打卡含脚本做不了的任务：" + "、".join(parts))
+            summary("今日打卡需你手动处理", body)
+            notify("特来电今日打卡需手动处理", body + f"\n{stamp}")
+            return 0
+
+        if invite_list:
+            # 邀请任务：尝试免费补签卡补今日；当天无漏签日则留待次日自动补签
+            mr_now = client.pro("ProSrv-MakeUpCheckIn", {"MakeUpType": 1})
+            if str(mr_now.get("state")) == "1" and ((mr_now.get("data") or {}).get("IsMakeUpSuccess")):
+                made_dates.append(str((mr_now.get("data") or {}).get("MakeUpDate") or today)[:10][5:])
+                refresh_status()
+                if today_signed():
+                    announce_success("签到成功（免费补签抵扣）", progress_line() + (f"\n奖品：{name}" if name else "") + makeup_suffix(""))
+                    return 0
+            refresh_status()
+            free_left = int(info.get("FreeMakeUpCount") or 0)
+            invite_names = "；".join(task_label(t) for t in invite_list)
+            if free_left > 0:
+                body = (
+                    progress_line() + (f"\n奖品：{name}" if name else "") +
+                    f"\n今日任务：{invite_names}" +
+                    "\n当天未产生漏签日不能预补，已先跳过今日邀请打卡；明日自动用 1 张免费补签卡补上今天" +
+                    f"\n当前剩余免费补签卡：{free_left} 张" +
+                    "\n若不想耗卡：今日 24 点前让好友点开分享链接助力，助力成功即自动完成今日打卡" +
+                    makeup_suffix("")
+                )
+                log(f"今日邀请任务跳过待明日免费补签，剩余免费补签卡 {free_left}")
+                summary("邀请任务先跳过，明日自动补签", body)
+                notify("特来电邀请任务先跳过，明日自动补签", body + f"\n{stamp}")
+                return 0
+            body = (
+                progress_line() + (f"\n奖品：{name}" if name else "") +
+                f"\n需手动完成：{invite_names}" +
+                "\n免费补签卡已用完（剩 0 张），脚本无法替你处理" +
+                "\n请今日内让好友点开分享链接助力（助力成功自动打卡），否则明天会漏签" +
+                makeup_suffix("")
+            )
+            log("今日邀请任务且免费补签卡已用完，需用户手动处理")
+            summary("脚本做不了：邀请任务（无补签卡）", body)
+            notify("特来电邀请任务需手动处理（无补签卡）", body + f"\n{stamp}")
+            return 0
+
+        if not complete_direct():
+            raise RuntimeError("签到失败")
         return 0
 
     except Exception as exc:  # noqa: BLE001 - 顶层兜底并输出摘要
